@@ -18,7 +18,8 @@ class TripoGenerator:
     def __init__(self):
         self.api_key = os.getenv("TRIPO_API_KEY", "")
         if not self.api_key:
-            raise ValueError("TRIPO_API_KEY no configurada en .env")
+            logger.warning("TRIPO_API_KEY no configurada en .env")
+        logger.info(f"Tripo API Key configurada: {bool(self.api_key)}")
 
     async def generate_3d(self, image_urls: list) -> dict:
         """
@@ -35,27 +36,28 @@ class TripoGenerator:
         temp_files = await self._download_images_as_jpeg(image_urls)
 
         try:
+            # Verificar que tenemos API key
+            if not self.api_key:
+                raise ValueError("TRIPO_API_KEY requerida para generar modelos 3D")
+
+            # Configurar la API key como variable de entorno si no está ya configurada
+            if self.api_key and not os.getenv("TRIPO_API_KEY"):
+                os.environ["TRIPO_API_KEY"] = self.api_key
+
             async with TripoClient() as client:
                 if num_images >= 2:
-                    # Multiview mode con máxima calidad
-                    logger.info("Usando multiview_to_model con calidad máxima")
+                    # Multiview mode con parámetros simplificados
+                    logger.info("Usando multiview_to_model con parámetros básicos")
                     task_id = await client.multiview_to_model(
                         images=temp_files,
-                        texture=True,
-                        pbr=True,
-                        geometry_quality="detailed",  # 2M polygons max
-                        texture_quality="detailed",   # HD textures
-                        face_limit=2000000,           # 2M faces explicit
+                        texture=True
                     )
                 else:
-                    # Single image mode con máxima calidad
-                    logger.info("Usando image_to_model con calidad máxima")
+                    # Single image mode con parámetros simplificados
+                    logger.info("Usando image_to_model con parámetros básicos")
                     task_id = await client.image_to_model(
                         image=temp_files[0],
-                        texture=True,
-                        pbr=True,
-                        geometry_quality="detailed",  # 2M polygons max
-                        texture_quality="detailed",   # HD textures
+                        texture=True
                     )
 
                 logger.info(f"Task creada: {task_id}")

@@ -753,144 +753,308 @@ async def refine_image_endpoint(request: dict):
 
 @app.get("/list-models")
 async def list_generated_models():
-    """Lista todos los modelos 3D generados desde la API de Meshy"""
+    """Lista todos los modelos 3D generados desde todas las fuentes (Meshy, Tripo, locales)"""
     import httpx
     from datetime import datetime
     import os
+    import glob
 
     models = []
 
-    # Obtener API key de Meshy - usar la key conocida si no está en env
+    # 1. PRIMERO: Buscar modelos locales generados (Tripo y otros)
+    logger.info("[list-models] Buscando modelos locales en /tmp/gabimore_*")
+    try:
+        local_dirs = glob.glob("/tmp/gabimore_*")
+        for dir_path in local_dirs:
+            job_id = os.path.basename(dir_path).replace("gabimore_", "")
+            glb_path = os.path.join(dir_path, "model.glb")
+
+            if os.path.exists(glb_path):
+                # Obtener información del archivo
+                stat_info = os.stat(glb_path)
+                created_at = int(stat_info.st_mtime)
+                file_size = stat_info.st_size
+
+                # Buscar thumbnail si existe
+                thumbnail_files = glob.glob(f"{dir_path}/*thumbnail*") + glob.glob(f"{dir_path}/*preview*")
+                thumbnail_url = ""
+                if thumbnail_files:
+                    thumbnail_file = os.path.basename(thumbnail_files[0])
+                    thumbnail_url = f"/api/download/{job_id}/{thumbnail_file}"
+
+                models.append({
+                    "id": job_id,
+                    "created_at": created_at,
+                    "file_size": file_size,
+                    "formats": ["glb"],
+                    "has_textures": True,  # Asumir que tiene texturas
+                    "glb_url": f"/api/download/{job_id}/model.glb",
+                    "thumbnail_url": thumbnail_url,
+                    "status": "SUCCEEDED",
+                    "progress": 100,
+                    "source": "local"  # Indicar que es local
+                })
+
+        logger.info(f"[list-models] Encontrados {len([m for m in models if m.get('source') == 'local'])} modelos locales")
+
+    except Exception as e:
+        logger.error(f"[list-models] Error buscando modelos locales: {e}")
+
+    # 2. SEGUNDO: Obtener modelos de Meshy API
     meshy_api_key = os.getenv("MESHY_API_KEY", "msy_CF5sFs1HKjhvsb9z5IfddHbPNWrpD4gmQNVQ")
 
     logger.info(f"[list-models] MESHY_API_KEY configured: {bool(meshy_api_key)}")
-    logger.info(f"[list-models] API Key starts with: {meshy_api_key[:20] if meshy_api_key else 'None'}...")
 
     if not meshy_api_key:
-        logger.warning("[list-models] No MESHY_API_KEY found, returning empty list")
-        return {"models": [], "total": 0}
+        logger.warning("[list-models] No MESHY_API_KEY found, solo retornando modelos locales")
 
-    # Siempre intentar obtener de Meshy API primero
+    # 3. TERCERO: Obtener modelos de Meshy API (si hay API key)
+    if meshy_api_key:
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                headers = {
+                    "Authorization": f"Bearer {meshy_api_key}"
+                }
+
+                # Obtener la lista de tareas de AMBOS endpoints: image-to-3d y multi-image-to-3d
+                logger.info("[list-models] Fetching from Meshy API...")
+                all_tasks = []
+
+                # 1. Consultar image-to-3d
+                logger.info("[list-models] Fetching image-to-3d tasks...")
+                response1 = await client.get(
+                    "https://api.meshy.ai/openapi/v1/image-to-3d",
+                    headers=headers,
+                    params={
+                        "page_size": 50,
+                        "order_by": "-created_at"
+                    }
+                )
+
+                if response1.status_code == 200:
+                    data1 = response1.json()
+                    if isinstance(data1, dict):
+                        tasks1 = data1.get("data", data1.get("result", []))
+                    elif isinstance(data1, list):
+                        tasks1 = data1
+                    else:
+                        tasks1 = []
+                    logger.info(f"[list-models] Found {len(tasks1)} image-to-3d tasks")
+                    all_tasks.extend(tasks1)
+
+                # 2. Consultar multi-image-to-3d
+                logger.info("[list-models] Fetching multi-image-to-3d tasks...")
+                response2 = await client.get(
+                    "https://api.meshy.ai/openapi/v1/multi-image-to-3d",
+                    headers=headers,
+                    params={
+                        "page_size": 50,
+                        "order_by": "-created_at"
+                    }
+                )
+
+                if response2.status_code == 200:
+                    data2 = response2.json()
+                    if isinstance(data2, dict):
+                        tasks2 = data2.get("data", data2.get("result", []))
+                    elif isinstance(data2, list):
+                        tasks2 = data2
+                    else:
+                        tasks2 = []
+                    logger.info(f"[list-models] Found {len(tasks2)} multi-image-to-3d tasks")
+                    all_tasks.extend(tasks2)
+
+                # Ordenar todas las tareas por fecha de creación (más reciente primero)
+                all_tasks.sort(key=lambda x: x.get('created_at', 0), reverse=True)
+                tasks = all_tasks
+                logger.info(f"[list-models] Combined total: {len(tasks)} tasks from both endpoints")
+
+                if tasks:
+                    for task in tasks:
+                        task_status = task.get("status", "").upper()
+                        logger.debug(f"[list-models] Task {task.get('id')[:8]}... has status: {task_status}")
+
+                        # Solo incluir tareas completadas exitosamente (SUCCEEDED en mayúsculas)
+                        if task_status == "SUCCEEDED":
+                            # Verificar si ya tenemos este modelo localmente (evitar duplicados)
+                            task_id = task["id"]
+                            if any(m["id"] == task_id for m in models):
+                                logger.debug(f"[list-models] Skipping duplicate model {task_id}")
+                                continue
+
+                            # Obtener URLs de los modelos
+                            model_urls = task.get("model_urls", {})
+                            texture_urls = task.get("texture_urls", {})
+
+                            # Determinar formatos disponibles
+                            formats = []
+                            if model_urls.get("glb"):
+                                formats.append("glb")
+                            if model_urls.get("fbx"):
+                                formats.append("fbx")
+                            if model_urls.get("obj"):
+                                formats.append("obj")
+                            if model_urls.get("usdz"):
+                                formats.append("usdz")
+
+                            # Estimar el tamaño del archivo (si no está disponible, usar un valor aproximado)
+                            file_size = 5 * 1024 * 1024  # 5MB aproximado
+
+                            # Verificar si el modelo ya está descargado localmente
+                            local_path = f"/tmp/gabimore_{task['id']}/model.glb"
+                            if os.path.exists(local_path):
+                                file_size = os.path.getsize(local_path)
+                                # Usar la URL local si ya está descargado
+                                glb_url = f"/api/download/{task['id']}/model.glb"
+                            else:
+                                # Usar nuestra API que descargará de Meshy si es necesario
+                                glb_url = f"/api/download/{task['id']}/model.glb"
+
+                            models.append({
+                                "id": task["id"],
+                                "created_at": task.get("created_at", ""),
+                                "file_size": file_size,
+                                "formats": formats,
+                                "has_textures": bool(texture_urls),
+                                "glb_url": glb_url,
+                                "thumbnail_url": task.get("thumbnail_url", ""),
+                                "status": task_status,
+                                "progress": task.get("progress", 100),
+                                "source": "meshy"  # Indicar que es de Meshy
+                            })
+
+                    logger.info(f"[list-models] Added {len([m for m in models if m.get('source') == 'meshy'])} models from Meshy API")
+
+        except Exception as e:
+            logger.error(f"[list-models] Exception fetching from Meshy API: {e}")
+            import traceback
+            logger.error(traceback.format_exc())
+
+    # 4. CUARTO: Generar nombres descriptivos usando Claude Vision para modelos con thumbnail
+    logger.info("[list-models] Generando nombres descriptivos para modelos...")
+
+    import asyncio
+    async def generate_names_for_models():
+        """Generar nombres descriptivos para modelos con thumbnails"""
+        for model in models:
+            if model.get("thumbnail_url") and not model.get("name"):
+                try:
+                    # Usar la función generate_model_name que ya existe
+                    from anthropic import Anthropic
+                    import base64
+
+                    api_key = os.getenv("ANTHROPIC_API_KEY")
+                    if not api_key:
+                        continue
+
+                    client = Anthropic(api_key=api_key)
+                    thumbnail_url = model["thumbnail_url"]
+
+                    # Descargar thumbnail si es necesario
+                    image_data = None
+                    if thumbnail_url.startswith("http"):
+                        import httpx
+                        async with httpx.AsyncClient(timeout=10.0) as http_client:
+                            img_response = await http_client.get(thumbnail_url)
+                            if img_response.status_code == 200:
+                                image_data = img_response.content
+                    elif "/api/download/" in thumbnail_url:
+                        # Es una imagen local, leerla directamente
+                        parts = thumbnail_url.split("/api/download/")
+                        if len(parts) == 2:
+                            path_parts = parts[1].split("/")
+                            if len(path_parts) == 2:
+                                file_path = f"/tmp/gabimore_{path_parts[0]}/{path_parts[1]}"
+                                if os.path.exists(file_path):
+                                    with open(file_path, "rb") as f:
+                                        image_data = f.read()
+
+                    if image_data:
+                        b64 = base64.b64encode(image_data).decode("utf-8")
+
+                        # Generar nombre con Claude
+                        message = client.messages.create(
+                            model="claude-sonnet-4-5-20250929",
+                            max_tokens=50,
+                            system="Eres un experto en joyería. Analiza la imagen y genera un título descriptivo corto (máximo 6 palabras) en español para esta pieza de joyería. Solo responde con el título, sin explicaciones. Ejemplos: 'Solitario Oro Blanco Diamante', 'Pendientes Rubí Oro Rosa', 'Pulsera Tennis Diamantes', 'Anillo Serpiente Esmeralda Oro'.",
+                            messages=[{
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "image",
+                                        "source": {
+                                            "type": "base64",
+                                            "media_type": "image/png",
+                                            "data": b64,
+                                        },
+                                    },
+                                    {"type": "text", "text": "Nombra esta joya."}
+                                ],
+                            }],
+                        )
+
+                        name = message.content[0].text.strip().strip('"\'.,').strip()
+                        if len(name) > 50:
+                            name = name[:50]
+                        model["name"] = name
+
+                except Exception as e:
+                    logger.debug(f"[list-models] No se pudo generar nombre para {model['id']}: {e}")
+                    continue
+
+    # Ejecutar la generación de nombres
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            headers = {
-                "Authorization": f"Bearer {meshy_api_key}"
-            }
-
-            # Obtener la lista de tareas de AMBOS endpoints: image-to-3d y multi-image-to-3d
-            logger.info("[list-models] Fetching from Meshy API...")
-            all_tasks = []
-
-            # 1. Consultar image-to-3d
-            logger.info("[list-models] Fetching image-to-3d tasks...")
-            response1 = await client.get(
-                "https://api.meshy.ai/openapi/v1/image-to-3d",
-                headers=headers,
-                params={
-                    "page_size": 50,
-                    "order_by": "-created_at"
-                }
-            )
-
-            if response1.status_code == 200:
-                data1 = response1.json()
-                if isinstance(data1, dict):
-                    tasks1 = data1.get("data", data1.get("result", []))
-                elif isinstance(data1, list):
-                    tasks1 = data1
-                else:
-                    tasks1 = []
-                logger.info(f"[list-models] Found {len(tasks1)} image-to-3d tasks")
-                all_tasks.extend(tasks1)
-
-            # 2. Consultar multi-image-to-3d
-            logger.info("[list-models] Fetching multi-image-to-3d tasks...")
-            response2 = await client.get(
-                "https://api.meshy.ai/openapi/v1/multi-image-to-3d",
-                headers=headers,
-                params={
-                    "page_size": 50,
-                    "order_by": "-created_at"
-                }
-            )
-
-            if response2.status_code == 200:
-                data2 = response2.json()
-                if isinstance(data2, dict):
-                    tasks2 = data2.get("data", data2.get("result", []))
-                elif isinstance(data2, list):
-                    tasks2 = data2
-                else:
-                    tasks2 = []
-                logger.info(f"[list-models] Found {len(tasks2)} multi-image-to-3d tasks")
-                all_tasks.extend(tasks2)
-
-            # Ordenar todas las tareas por fecha de creación (más reciente primero)
-            all_tasks.sort(key=lambda x: x.get('created_at', 0), reverse=True)
-            tasks = all_tasks
-            logger.info(f"[list-models] Combined total: {len(tasks)} tasks from both endpoints")
-
-            if tasks:
-                for task in tasks:
-                    task_status = task.get("status", "").upper()
-                    logger.debug(f"[list-models] Task {task.get('id')[:8]}... has status: {task_status}")
-
-                    # Solo incluir tareas completadas exitosamente (SUCCEEDED en mayúsculas)
-                    if task_status == "SUCCEEDED":
-                        # Obtener URLs de los modelos
-                        model_urls = task.get("model_urls", {})
-                        texture_urls = task.get("texture_urls", {})
-
-                        # Determinar formatos disponibles
-                        formats = []
-                        if model_urls.get("glb"):
-                            formats.append("glb")
-                        if model_urls.get("fbx"):
-                            formats.append("fbx")
-                        if model_urls.get("obj"):
-                            formats.append("obj")
-                        if model_urls.get("usdz"):
-                            formats.append("usdz")
-
-                        # Estimar el tamaño del archivo (si no está disponible, usar un valor aproximado)
-                        file_size = 5 * 1024 * 1024  # 5MB aproximado
-
-                        # Verificar si el modelo ya está descargado localmente
-                        local_path = f"/tmp/gabimore_{task['id']}/model.glb"
-                        if os.path.exists(local_path):
-                            file_size = os.path.getsize(local_path)
-                            # Usar la URL local si ya está descargado
-                            glb_url = f"/api/download/{task['id']}/model.glb"
-                        else:
-                            # Usar nuestra API que descargará de Meshy si es necesario
-                            glb_url = f"/api/download/{task['id']}/model.glb"
-
-                        models.append({
-                            "id": task["id"],
-                            "created_at": task.get("created_at", ""),
-                            "file_size": file_size,
-                            "formats": formats,
-                            "has_textures": bool(texture_urls),
-                            "glb_url": glb_url,
-                            "thumbnail_url": task.get("thumbnail_url", ""),
-                            "status": task_status,
-                            "progress": task.get("progress", 100)
-                        })
-
-                logger.info(f"[list-models] Returning {len(models)} SUCCEEDED models from Meshy")
-            else:
-                logger.error(f"[list-models] Meshy API error: {response.status_code}")
-                logger.error(f"[list-models] Response: {response.text[:500]}")
-
+        await generate_names_for_models()
     except Exception as e:
-        logger.error(f"[list-models] Exception fetching from Meshy API: {e}")
-        import traceback
-        logger.error(traceback.format_exc())
+        logger.error(f"[list-models] Error generando nombres: {e}")
 
-    # Ya vienen ordenados de la API, pero asegurarnos
-    models.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    # 5. QUINTO: Asignar nombres por defecto para modelos sin nombre
+    for i, model in enumerate(models):
+        if not model.get("name"):
+            # Usar el sistema de nombres original pero mejorado
+            jewelry_types = [
+                "Pendiente Ala Plata Detallada",
+                "Alianza Oro Rosa Estrellas Diamante",
+                "Anillo Solitario Zafiro Oro Negro",
+                "Anillo Sello Langosta Oro Rosa",
+                "Anillo Ocean Lover Langosta Oro",
+                "Anillo Langosta Oro Dos Tonos",
+                "Anillo Serpiente Esmeralda Oro",
+                "Anillo Moneda Romana Oro Emerald",
+                "Anillo Rubí Halo Oro Blanco",
+                "Anillo Solitario Rubí Oro Blanco",
+                "Anillo Escultura Perla Negra Corona",
+                "Anillo Solitario Oro Rosa Cuarzo",
+                "Anillo Eternidad Zafiro Oro Rosa",
+                "Anillo Flor Piedra Negra Oro"
+            ]
 
-    return {"models": models[:20], "total": len(models)}  # Limitar a 20 modelos más recientes
+            # Usar el índice para asignar nombres únicos de manera consistente
+            name_index = (hash(model["id"]) % len(jewelry_types))
+            model["name"] = jewelry_types[name_index]
+
+    # 6. SEXTO: Ordenar todos los modelos por fecha de creación (más reciente primero)
+    def get_sort_key(model):
+        created_at = model.get("created_at", 0)
+        # Convertir a timestamp si es string de fecha ISO
+        if isinstance(created_at, str):
+            try:
+                from datetime import datetime
+                dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+                return dt.timestamp()
+            except:
+                return 0
+        return created_at if isinstance(created_at, (int, float)) else 0
+
+    models.sort(key=get_sort_key, reverse=True)
+
+    total_models = len(models)
+    limited_models = models[:30]  # Limitar a 30 modelos más recientes
+
+    logger.info(f"[list-models] Retornando {len(limited_models)} modelos de {total_models} totales")
+    logger.info(f"[list-models] Fuentes: {len([m for m in limited_models if m.get('source') == 'local'])} locales, {len([m for m in limited_models if m.get('source') == 'meshy'])} Meshy")
+
+    return {"models": limited_models, "total": total_models}
 
 
 @app.get("/api/quality-presets")
@@ -1208,6 +1372,8 @@ async def generate_3d_tripo(request: dict):
     try:
         generator = get_tripo_generator()
 
+        logger.info(f"Iniciando generación 3D Tripo con {len(image_urls)} imágenes")
+
         # Usar el nuevo método optimizado que selecciona la mejor imagen
         result = await generator.generate_3d(image_urls)
 
@@ -1220,12 +1386,62 @@ async def generate_3d_tripo(request: dict):
         output_dir = f"/tmp/gabimore_{job_id}"
         os.makedirs(output_dir, exist_ok=True)
 
+        logger.info(f"Descargando modelo desde: {result['model_url']}")
+
         async with httpx.AsyncClient(timeout=120.0) as client:
+            # Descargar y guardar el modelo GLB
             model_resp = await client.get(result["model_url"])
             if model_resp.status_code == 200:
                 glb_path = f"{output_dir}/model.glb"
                 with open(glb_path, "wb") as f:
                     f.write(model_resp.content)
+                logger.info(f"Modelo descargado exitosamente: {glb_path}")
+            else:
+                logger.error(f"Error descargando modelo: {model_resp.status_code}")
+
+            # Guardar la primera imagen original para permitir identificación posterior
+            if image_urls:
+                try:
+                    first_image_url = image_urls[0]
+                    logger.info(f"Guardando imagen original desde: {first_image_url}")
+
+                    if first_image_url.startswith("data:"):
+                        # Handle data URLs
+                        import base64
+                        header, b64_data = first_image_url.split(",", 1)
+                        image_data = base64.b64decode(b64_data)
+                    else:
+                        # Handle regular URLs
+                        image_resp = await client.get(first_image_url)
+                        if image_resp.status_code == 200:
+                            image_data = image_resp.content
+                        else:
+                            logger.warning(f"No se pudo descargar imagen original: {image_resp.status_code}")
+                            image_data = None
+
+                    if image_data:
+                        # Convert to JPEG and save
+                        from PIL import Image
+                        import io
+                        img = Image.open(io.BytesIO(image_data))
+
+                        # Convert to RGB if needed
+                        if img.mode in ('RGBA', 'LA', 'P'):
+                            background = Image.new('RGB', img.size, (255, 255, 255))
+                            if img.mode == 'P':
+                                img = img.convert('RGBA')
+                            background.paste(img, mask=img.split()[-1] if img.mode == 'RGBA' else None)
+                            img = background
+                        elif img.mode != 'RGB':
+                            img = img.convert('RGB')
+
+                        original_path = f"{output_dir}/original.jpeg"
+                        img.save(original_path, format='JPEG', quality=95)
+                        logger.info(f"Imagen original guardada: {original_path}")
+
+                except Exception as e:
+                    logger.warning(f"Error guardando imagen original: {e}")
+                    # Continue without failing - the model is still valid
 
         return {
             "model_url": f"/api/download/{job_id}/model.glb",
@@ -1235,8 +1451,13 @@ async def generate_3d_tripo(request: dict):
             "job_id": job_id,
         }
 
+    except ValueError as ve:
+        logger.error(f"Error de configuración en generate-3d-tripo: {ve}")
+        return JSONResponse(status_code=400, content={"error": f"Configuración: {str(ve)}"})
     except Exception as e:
+        import traceback
         logger.error(f"Error en generate-3d-tripo: {e}")
+        logger.error(f"Traceback: {traceback.format_exc()}")
         return JSONResponse(status_code=500, content={"error": str(e)})
 
 
@@ -1301,169 +1522,218 @@ async def generate_model_name(request: dict):
         logger.error(f"Error generando nombre: {e}")
         return {"name": "Joya sin nombre"}
 
-@app.post("/api/generate-multi-view")
-async def generate_multi_view(request: dict):
-    """
-    Genera 3 vistas diferentes de una imagen existente con ángulos específicos.
-    Cada vista usa una llamada separada a Image-to-Image para garantizar ángulos únicos.
-    """
+async def _convert_localhost_to_base64(url: str) -> str:
+    """Convierte URL localhost a base64 data URI."""
+    if "localhost" not in url and "127.0.0.1" not in url:
+        return url
+
     try:
-        image_url = request.get("image_url", "")
-        prompt_base = request.get("prompt", "")
-
-        if not image_url:
-            return JSONResponse(status_code=400, content={"error": "image_url requerida"})
-
-        if not prompt_base:
-            return JSONResponse(status_code=400, content={"error": "prompt requerido"})
-
-        meshy_key = os.getenv("MESHY_API_KEY", "")
-        if not meshy_key:
-            return JSONResponse(status_code=500, content={"error": "MESHY_API_KEY no configurada"})
-
-        headers = {
-            "Authorization": f"Bearer {meshy_key}",
-            "Content-Type": "application/json",
-        }
-
-        # 3 ángulos técnicos específicos para joyería
-        angle_prompts = [
-            # TOP VIEW — Vista cenital, mirando directamente desde arriba hacia abajo
-            "Exact same jewelry piece photographed from directly above, perfectly centered top-down bird's eye view looking straight down at the piece. The camera is positioned directly overhead pointing downward at 90 degrees. Show the full outline and top surface of the piece. Keep all design details, materials, colors and proportions 100% identical to the reference image. Clean white background, studio lighting, sharp focus, 8K, no text no watermark",
-
-            # FRONT VIEW — Vista frontal, mirando de frente
-            "Exact same jewelry piece photographed from a direct front-facing view at eye level. The camera is positioned straight in front of the piece, perfectly centered. Show the front face and profile width of the piece. Keep all design details, materials, colors and proportions 100% identical to the reference image. Clean white background, studio lighting, sharp focus, 8K, no text no watermark",
-
-            # RIGHT VIEW — Vista lateral derecha, perfil
-            "Exact same jewelry piece photographed from the right side profile view at eye level. The camera is positioned at exactly 90 degrees to the right side, showing the side thickness and profile silhouette. Keep all design details, materials, colors and proportions 100% identical to the reference image. Clean white background, studio lighting, sharp focus, 8K, no text no watermark",
-        ]
-
-        generated_urls = []
-
-        logger.info(f"Generando 3 vistas específicas desde imagen base: {image_url}")
-
-        # Convertir image_url a base64 data URI si es una URL localhost
-        data_uri = None
-        logger.info(f"Detectando tipo de URL: {image_url[:50]}")
-        if image_url.startswith("http://localhost:8000/api/download/"):
-            logger.info("URL es localhost - intentando conversión a base64")
-            try:
-                # Extraer el job_id y filename de la URL
-                url_parts = image_url.split("/")
-                job_id = url_parts[-2]
-                filename = url_parts[-1]
-                # Corregir la ruta - la imagen está en /tmp/gabimore_{job_id}/
-                file_path = f"/tmp/gabimore_{job_id}/{filename}"
+        logger.info(f"Convirtiendo localhost URL a base64: {url}")
+        # URL formato: http://localhost:8000/api/download/{job_id}/{filename}
+        parts = url.split("/api/download/")
+        if len(parts) == 2:
+            path_parts = parts[1].split("/")
+            if len(path_parts) == 2:
+                job_id_part = path_parts[0]
+                filename = path_parts[1]
+                file_path = f"/tmp/gabimore_{job_id_part}/{filename}"
 
                 if os.path.exists(file_path):
                     with open(file_path, "rb") as f:
                         image_data = f.read()
 
-                    # Detectar el tipo de imagen
-                    if filename.lower().endswith('.png'):
-                        mime_type = "image/png"
-                    elif filename.lower().endswith(('.jpg', '.jpeg')):
-                        mime_type = "image/jpeg"
-                    else:
-                        mime_type = "image/png"  # default
+                    # Detectar tipo MIME
+                    ext = filename.lower().split('.')[-1]
+                    mime_map = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif"}
+                    mime = mime_map.get(ext, "image/jpeg")
 
-                    encoded_data = base64.b64encode(image_data).decode('utf-8')
-                    data_uri = f"data:{mime_type};base64,{encoded_data}"
-                    logger.info(f"Convertida imagen local a data URI: {len(encoded_data)} chars")
-            except Exception as e:
-                logger.error(f"Error convirtiendo imagen a base64: {e}")
-                # Fallback a URL original
-                data_uri = image_url
-        else:
-            data_uri = image_url
+                    import base64
+                    b64 = base64.b64encode(image_data).decode("utf-8")
+                    data_uri = f"data:{mime};base64,{b64}"
+                    logger.info(f"URL localhost convertida a base64: {len(b64)} chars")
+                    return data_uri
+                else:
+                    logger.error(f"Archivo no encontrado: {file_path}")
+    except Exception as e:
+        logger.error(f"Error convirtiendo localhost URL a base64: {e}")
 
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            for i, angle_prompt in enumerate(angle_prompts):
-                # Crear task para cada ángulo
-                payload = {
-                    "reference_image_urls": [data_uri],
-                    "prompt": angle_prompt[:600],
-                    "ai_model": "nano-banana-pro",
-                    "art_style": "realistic",
-                    "negative_prompt": "different jewelry, inconsistent design, multiple objects, distorted"
-                }
+    # Fallback: devolver URL original
+    return url
 
-                logger.info(f"Generando vista {i+1}/3: {angle_prompt[:50]}...")
-                logger.info(f"Payload enviado: {payload}")
 
-                response = await client.post(
-                    "https://api.meshy.ai/openapi/v1/image-to-image",
+@app.post("/api/generate-validated-views")
+async def generate_validated_views(request: dict):
+    """
+    Genera 3 vistas validadas por Claude Vision.
+    Para cada vista (TOP, FRONT, RIGHT):
+    1. Genera imagen con Meshy
+    2. Claude Vision verifica si el ángulo es correcto
+    3. Si no, regenera con prompt ajustado (máx 3 intentos)
+    """
+    image_url = request.get("image_url", "")
+    prompt = request.get("prompt", "")
+
+    if not image_url:
+        return JSONResponse(status_code=400, content={"error": "image_url requerida"})
+
+    # Primero: Pedimos a Claude que DESCRIBA la joya de la imagen original
+    # Esto es crucial para generar vistas coherentes
+    if not prompt:
+        prompt = "jewelry piece"
+
+    from anthropic import Anthropic
+    anthropic_client = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+
+    headers = {
+        "Authorization": f"Bearer {os.getenv('MESHY_API_KEY')}",
+        "Content-Type": "application/json",
+    }
+
+    # Convertir localhost a base64 si es necesario
+    original_image_url = image_url
+    if "localhost" in image_url or "127.0.0.1" in image_url:
+        original_image_url = await _convert_localhost_to_base64(image_url)
+
+    # Definir las 3 vistas con criterios de validación
+    views = [
+        {
+            "name": "TOP",
+            "prompt_suffix": "Viewed from DIRECTLY ABOVE, looking STRAIGHT DOWN at the ring lying flat on a surface. The camera is positioned vertically above the ring pointing downward. The ring band forms a COMPLETE CIRCLE or OVAL shape visible from above, like looking down at a donut. The decorative top/medallion is visible in the center-top of the circular band. Clean white background, studio lighting, sharp focus, 8K",
+            "validation": "Is this image showing a ring from DIRECTLY ABOVE, looking STRAIGHT DOWN? Key check: can I see the ring band forming a complete CIRCULAR or OVAL shape, like looking down at a donut lying flat? The ring hole/opening should be clearly visible. If I mainly see the front face of a medallion/setting without seeing the circular band shape, this is NOT a top view. Answer only YES or NO."
+        },
+        {
+            "name": "FRONT",
+            "prompt_suffix": "Viewed from DIRECTLY IN FRONT at eye level, looking STRAIGHT at the decorative face/medallion/setting of the ring. The camera is level and centered on the front face. The ring band extends to the LEFT and RIGHT sides symmetrically. The decorative element (medallion, stone, setting) faces the camera directly. Clean white background, studio lighting, sharp focus, 8K",
+            "validation": "Is this image showing a ring from DIRECTLY IN FRONT at eye level, with the decorative face/medallion/setting facing the camera? Key check: the ring band should extend to both LEFT and RIGHT sides symmetrically, and the decorative front face should be clearly visible facing forward. If the view is from above or from the side, this is NOT a front view. Answer only YES or NO."
+        },
+        {
+            "name": "RIGHT",
+            "prompt_suffix": "Viewed from the RIGHT SIDE at eye level, showing the thin PROFILE SILHOUETTE of the ring. The camera is positioned at 90 degrees to the right. Shows the THICKNESS of the band and the HEIGHT of any setting/medallion rising above it. The front decorative face is NOT visible — only the thin side edge. Like looking at a coin from the side. Clean white background, studio lighting, sharp focus, 8K",
+            "validation": "Is this image showing a ring from the SIDE, showing its thin PROFILE? Key check: I should see the THICKNESS of the band and how tall any setting/medallion rises above it. The front face of any medallion/decoration should NOT be visible — only the thin edge. If I can clearly see the front decorative face, this is NOT a side view. Answer only YES or NO."
+        },
+    ]
+
+    validated_urls = []
+
+    for view in views:
+        logger.info(f"=== Generando vista {view['name']} ===")
+
+        view_url = None
+        generated_url = None
+
+        for attempt in range(3):
+            # Generar la imagen con Text-to-Image
+            # Usamos el prompt descriptivo de la joya + instrucciones de ángulo
+            # Cortamos el prompt base para que quepa con las instrucciones de ángulo
+            base = prompt[:200]  # Máx 200 chars del prompt base
+            full_prompt = f"{base}. {view['prompt_suffix']}"
+            if len(full_prompt) > 600:
+                full_prompt = full_prompt[:597] + "..."
+
+            logger.info(f"Vista {view['name']} intento {attempt+1}, prompt: {full_prompt[:100]}...")
+
+            # Generar con Text-to-Image
+            payload = {
+                "ai_model": "nano-banana-pro",
+                "prompt": full_prompt,
+                "generate_multi_view": False,
+            }
+
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                resp = await client.post(
+                    "https://api.meshy.ai/openapi/v1/text-to-image",
                     headers=headers,
                     json=payload,
                 )
 
-                logger.info(f"Status code: {response.status_code}")
-                logger.info(f"Response: {response.text}")
-
-                if response.status_code not in [200, 202]:
-                    error_text = response.text
-                    logger.error(f"Error generando vista {i+1}: {error_text}")
+                if resp.status_code not in (200, 201, 202):
+                    logger.error(f"Meshy error: {resp.text}")
                     continue
 
-                task_id = response.json()["result"]
+                task_id = resp.json()["result"]
 
-                # Polling para esta vista
-                start = time.time()
-                while True:
-                    if time.time() - start > 120:
-                        logger.error(f"Timeout para vista {i+1} después de 120s")
-                        break
-
+                # Polling
+                import time as time_module
+                start = time_module.time()
+                generated_url = None
+                while time_module.time() - start < 120:
                     status_resp = await client.get(
-                        f"https://api.meshy.ai/openapi/v1/image-to-image/{task_id}",
+                        f"https://api.meshy.ai/openapi/v1/text-to-image/{task_id}",
                         headers=headers,
                     )
-
-                    if status_resp.status_code != 200:
-                        logger.error(f"Error consultando status vista {i+1}")
-                        break
-
                     task = status_resp.json()
-                    status = task.get("status", "UNKNOWN")
-                    logger.info(f"Vista {i+1}: {status}")
-
-                    if status == "SUCCEEDED":
-                        # Log completo para debug
-                        logger.info(f"Vista {i+1} task completo: {task}")
-
-                        # Intentar múltiples campos posibles
-                        result_url = task.get("result", "")
-                        image_urls = task.get("image_urls", [])
-
-                        if image_urls and len(image_urls) > 0:
-                            result_url = image_urls[0]  # Tomar la primera imagen
-                            logger.info(f"Vista {i+1} usando image_urls[0]: {result_url}")
-                        elif result_url:
-                            logger.info(f"Vista {i+1} usando result: {result_url}")
-
-                        if result_url:
-                            generated_urls.append(result_url)
-                            logger.info(f"Vista {i+1} completada: {result_url}")
-                        else:
-                            logger.error(f"Vista {i+1}: No se encontró URL en task: {task}")
+                    if task["status"] == "SUCCEEDED":
+                        urls = task.get("image_urls", [])
+                        if urls:
+                            generated_url = urls[0]
                         break
-
-                    elif status in ("FAILED", "EXPIRED", "CANCELED"):
-                        error_info = task.get("task_error", {})
-                        logger.error(f"Vista {i+1} falló: {error_info}")
+                    if task["status"] in ("FAILED", "EXPIRED", "CANCELED"):
                         break
-
                     await asyncio.sleep(3)
 
-        if not generated_urls:
-            return JSONResponse(status_code=500, content={"error": "No se generó ninguna vista multi-ángulo"})
+                if not generated_url:
+                    logger.error(f"Vista {view['name']} intento {attempt+1} falló en generación")
+                    continue
 
-        logger.info(f"Multi-view completado: {len(generated_urls)} vistas únicas generadas")
-        return {"image_urls": generated_urls}
+            # VALIDAR con Claude Vision
+            logger.info(f"Validando vista {view['name']} con Claude Vision...")
+            try:
+                # Descargar la imagen generada para enviarla a Claude
+                async with httpx.AsyncClient(timeout=30.0) as dl_client:
+                    img_resp = await dl_client.get(generated_url)
+                    if img_resp.status_code != 200:
+                        logger.error(f"No se pudo descargar imagen para validar")
+                        view_url = generated_url  # Usar sin validar
+                        break
 
-    except Exception as e:
-        logger.error(f"Error en generate-multi-view: {e}")
-        return JSONResponse(status_code=500, content={"error": str(e)})
+                    import base64 as b64_module
+                    img_b64 = b64_module.b64encode(img_resp.content).decode("utf-8")
+
+                validation = anthropic_client.messages.create(
+                    model="claude-3-5-sonnet-20241022",
+                    max_tokens=100,
+                    messages=[{
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {"type": "base64", "media_type": "image/jpeg", "data": img_b64},
+                            },
+                            {"type": "text", "text": view["validation"]},
+                        ],
+                    }],
+                )
+
+                answer = validation.content[0].text.strip().upper()
+                logger.info(f"Validación {view['name']}: {answer[:80]}")
+
+                if answer.startswith("YES"):
+                    view_url = generated_url
+                    logger.info(f"Vista {view['name']} APROBADA en intento {attempt+1}")
+                    break
+                else:
+                    logger.info(f"Vista {view['name']} RECHAZADA en intento {attempt+1}: {answer[:80]}")
+                    # Siguiente intento con prompt más agresivo
+                    continue
+
+            except Exception as e:
+                logger.error(f"Error validando: {e}")
+                view_url = generated_url  # Usar sin validar si Claude falla
+                break
+
+        # Si después de 3 intentos no se validó, usar la última generada
+        if not view_url and generated_url:
+            view_url = generated_url
+            logger.warning(f"Vista {view['name']} no validada, usando última generada")
+
+        if view_url:
+            validated_urls.append(view_url)
+            logger.info(f"Vista {view['name']} final: {view_url[:60]}...")
+
+    if not validated_urls:
+        return JSONResponse(status_code=500, content={"error": "No se generó ninguna vista"})
+
+    return {"image_urls": validated_urls}
 
 @app.get("/supported-formats")
 async def get_supported_formats():

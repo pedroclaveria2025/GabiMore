@@ -8,10 +8,22 @@ import useStore from './store/useStore';
 
 function App() {
   const [showExportDialog, setShowExportDialog] = useState(false);
-  const [currentStep, setCurrentStep] = useState(1); // 1=Descripción, 2=Prompt, 3=Imagen, 4=Multi-vista, 5=Modelo 3D
+  const [currentStep, setCurrentStep] = useState(1); // Paso que se está VIENDO ahora
+  const [highestStep, setHighestStep] = useState(1); // Paso más alto alcanzado
   const [flowMode, setFlowMode] = useState<'text' | 'image'>('text'); // Para el tab en paso 1
   const [resetKey, setResetKey] = useState(0); // Key to trigger reset in TextTo3DFlow
   const [analyzedImageData, setAnalyzedImageData] = useState<{ image_url: string, description: string, job_id: string } | null>(null);
+
+  // Estados del flujo de creación — viven en App.tsx para sobrevivir al desmontaje de TextTo3DFlow
+  const [userDescription, setUserDescription] = useState('');
+  const [enhancedPrompt, setEnhancedPrompt] = useState('');
+  const [singleImage, setSingleImage] = useState('');
+  const [multiViewImages, setMultiViewImages] = useState<string[]>([]);
+  const [flowQuality, setFlowQuality] = useState<'standard' | 'best'>('best');
+
+  // Estado del sidebar colapsable
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+
   const { currentModel, uploadedImage, setCurrentModel, loadGeneratedModels } = useStore();
 
   // Handler for when a model is generated from text/image flow
@@ -26,6 +38,9 @@ function App() {
       id: data.job_id,
     });
     setCurrentStep(5); // Go to 3D viewer step
+    if (5 > highestStep) {
+      setHighestStep(5);
+    }
 
     // Auto-refresh de la lista de modelos con reintentos
     // (dar tiempo a que Meshy registre el modelo como SUCCEEDED)
@@ -54,9 +69,16 @@ function App() {
   // Handler to start a new jewelry creation
   const handleNewJewelry = () => {
     setCurrentStep(1);
+    setHighestStep(1);
     setFlowMode('text');
     setCurrentModel(null);
     setAnalyzedImageData(null); // Clear analyzed image data
+    // Reset lifted states
+    setUserDescription('');
+    setEnhancedPrompt('');
+    setSingleImage('');
+    setMultiViewImages([]);
+    setFlowQuality('best');
     setResetKey(prev => prev + 1); // Trigger reset in TextTo3DFlow
   };
 
@@ -64,6 +86,17 @@ function App() {
   const handleModelSelected = (modelId: string) => {
     // This will be handled by ProjectManager calling useStore.loadModelById
     setCurrentStep(5); // Go directly to 3D viewer
+    if (5 > highestStep) {
+      setHighestStep(5);
+    }
+  };
+
+  // Handler for TextTo3DFlow step changes
+  const handleStepChange = (step: number) => {
+    setCurrentStep(step);
+    if (step > highestStep) {
+      setHighestStep(step);
+    }
   };
 
   // Handler for when image is analyzed with Claude Vision
@@ -74,6 +107,9 @@ function App() {
     setFlowMode('text');
     // Jump directly to step 3 (Image) to show the uploaded image
     setCurrentStep(3);
+    if (3 > highestStep) {
+      setHighestStep(3);
+    }
   };
 
   // Breadcrumb/Stepper component
@@ -87,8 +123,8 @@ function App() {
     ];
 
     const canGoToStep = (stepId: number) => {
-      // Can go back to any completed step
-      return stepId < currentStep;
+      // Can go to any step that has been reached
+      return stepId <= highestStep;
     };
 
     return (
@@ -115,7 +151,7 @@ function App() {
                   alignItems: 'center',
                   gap: '4px',
                   cursor: canGoToStep(step.id) ? 'pointer' : 'default',
-                  opacity: step.id > currentStep ? 0.4 : 1
+                  opacity: step.id > highestStep ? 0.4 : 1
                 }}
               >
                 <div style={{
@@ -128,17 +164,17 @@ function App() {
                   fontSize: '14px',
                   fontWeight: 'bold',
                   backgroundColor: step.id === currentStep ? '#f59e0b' :
-                                  step.id < currentStep ? '#059669' : '#e5e7eb',
-                  color: step.id === currentStep || step.id < currentStep ? 'white' : '#6b7280',
+                                  step.id < highestStep ? '#059669' : '#e5e7eb',
+                  color: step.id <= highestStep ? 'white' : '#6b7280',
                   transition: 'all 0.2s'
                 }}>
-                  {step.id < currentStep ? '✓' : step.icon}
+                  {step.id < highestStep && step.id !== currentStep ? '✓' : step.icon}
                 </div>
                 <span style={{
                   fontSize: '11px',
                   fontWeight: step.id === currentStep ? 'bold' : 'normal',
                   color: step.id === currentStep ? '#f59e0b' :
-                         step.id < currentStep ? '#059669' : '#6b7280'
+                         step.id < highestStep ? '#059669' : '#6b7280'
                 }}>
                   {step.name}
                 </span>
@@ -148,7 +184,7 @@ function App() {
                 <div style={{
                   width: '40px',
                   height: '2px',
-                  backgroundColor: step.id < currentStep ? '#059669' : '#e5e7eb',
+                  backgroundColor: step.id < highestStep ? '#059669' : '#e5e7eb',
                   marginTop: '-12px'
                 }} />
               )}
@@ -301,32 +337,97 @@ function App() {
       </header>
 
       <div className="flex flex-1 overflow-hidden">
-        {/* Sidebar izquierdo - Solo modelos generados */}
-        <div className="w-60 bg-white border-r border-gray-200 overflow-y-auto">
-          <div className="p-4">
+        {/* Sidebar colapsable */}
+        <div style={{
+          width: sidebarCollapsed ? '48px' : '260px',
+          minWidth: sidebarCollapsed ? '48px' : '260px',
+          transition: 'width 200ms ease, min-width 200ms ease',
+          borderRight: '1px solid #e5e7eb',
+          backgroundColor: '#f9fafb',
+          display: 'flex',
+          flexDirection: 'column',
+          overflow: 'hidden',
+          height: '100%',
+        }}>
+          {/* Header del sidebar */}
+          <div style={{
+            padding: sidebarCollapsed ? '12px 8px' : '12px 16px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: sidebarCollapsed ? 'center' : 'space-between',
+            gap: '8px',
+          }}>
+            {!sidebarCollapsed && (
+              <button
+                onClick={handleNewJewelry}
+                style={{
+                  flex: 1,
+                  padding: '10px 16px',
+                  backgroundColor: '#f59e0b',
+                  color: 'white',
+                  border: 'none',
+                  borderRadius: '8px',
+                  fontSize: '14px',
+                  fontWeight: '600',
+                  cursor: 'pointer',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                + Nueva Joya
+              </button>
+            )}
             <button
-              onClick={handleNewJewelry}
+              onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
               style={{
-                width: '100%',
-                padding: '12px',
-                backgroundColor: '#f59e0b',
-                color: 'white',
+                padding: '8px',
+                backgroundColor: 'transparent',
                 border: 'none',
-                borderRadius: '8px',
-                fontSize: '14px',
-                fontWeight: 'bold',
                 cursor: 'pointer',
-                marginBottom: '16px',
+                fontSize: '18px',
+                color: '#6b7280',
+                borderRadius: '6px',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                gap: '8px'
+                flexShrink: 0,
               }}
+              title={sidebarCollapsed ? 'Abrir sidebar' : 'Cerrar sidebar'}
             >
-              ➕ Nueva Joya
+              {sidebarCollapsed ? '☰' : '◀'}
             </button>
-            <ProjectManager onModelSelected={handleModelSelected} />
           </div>
+
+          {/* Lista de modelos — solo si está abierto */}
+          {!sidebarCollapsed && (
+            <div style={{ flex: 1, overflowY: 'auto', padding: '0 8px 12px 8px' }}>
+              <ProjectManager onModelSelected={handleModelSelected} />
+            </div>
+          )}
+
+          {/* Cuando está colapsado, mostrar botón Nueva Joya como icono */}
+          {sidebarCollapsed && (
+            <div style={{ padding: '8px', display: 'flex', justifyContent: 'center' }}>
+              <button
+                onClick={handleNewJewelry}
+                style={{
+                  width: '32px',
+                  height: '32px',
+                  backgroundColor: '#f59e0b',
+                  color: 'white',
+                  border: 'none',
+                  borderRadius: '8px',
+                  fontSize: '18px',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+                title="Nueva Joya"
+              >
+                +
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Área central */}
@@ -335,18 +436,28 @@ function App() {
           <div className="flex-1 overflow-auto">
             <CentralContent />
 
-            {/* TextTo3DFlow renders outside switch to maintain state across steps */}
-            {(currentStep >= 1 && currentStep <= 4 && flowMode === 'text') && (
+            {/* TextTo3DFlow never unmounts to maintain state across steps */}
+            <div style={{ display: (currentStep >= 1 && currentStep <= 4 && flowMode === 'text') ? 'block' : 'none' }}>
               <TextTo3DFlow
                 onModelGenerated={handleNewModel}
-                onStepChange={setCurrentStep}
+                onStepChange={handleStepChange}
                 currentStep={currentStep}
                 resetKey={resetKey}
                 initialImage={analyzedImageData?.image_url}
                 initialPrompt={analyzedImageData?.description}
                 initialStep={analyzedImageData ? 3 : undefined}
+                userDescription={userDescription}
+                setUserDescription={setUserDescription}
+                enhancedPrompt={enhancedPrompt}
+                setEnhancedPrompt={setEnhancedPrompt}
+                singleImage={singleImage}
+                setSingleImage={setSingleImage}
+                multiViewImages={multiViewImages}
+                setMultiViewImages={setMultiViewImages}
+                flowQuality={flowQuality}
+                setFlowQuality={setFlowQuality}
               />
-            )}
+            </div>
           </div>
         </div>
       </div>

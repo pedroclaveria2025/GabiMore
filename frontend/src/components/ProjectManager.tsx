@@ -18,23 +18,6 @@ const ProjectManager: React.FC<ProjectManagerProps> = ({ onModelSelected }) => {
     loadGeneratedModels();
   }, [loadGeneratedModels]);
 
-  // Función para formatear el tamaño del archivo
-  const formatFileSize = (bytes: number): string => {
-    const mb = bytes / (1024 * 1024);
-    return `${mb.toFixed(1)} MB`;
-  };
-
-  // Función para formatear la fecha
-  const formatDate = (dateString: string): string => {
-    const date = new Date(dateString);
-    return date.toLocaleDateString('es-ES', {
-      day: '2-digit',
-      month: '2-digit',
-      year: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit'
-    });
-  };
 
   // Función para generar un nombre de proyecto basado en el ID
   const generateProjectName = (id: string, index: number): string => {
@@ -59,62 +42,42 @@ const ProjectManager: React.FC<ProjectManagerProps> = ({ onModelSelected }) => {
   };
 
   return (
-    <div className="panel">
-      <h3 className="text-lg font-semibold mb-3">Modelos Generados</h3>
-      <div className="space-y-2">
-        {generatedModels.slice(0, 6).map((model, index) => (
-          <button
+    <div>
+      <div>
+        {generatedModels.map((model, index) => (
+          <div
             key={model.id}
             onClick={() => handleModelClick(model.id)}
-            className={`w-full text-left p-2 rounded hover:bg-gray-50 transition-colors ${
-              currentModel?.id === model.id ? 'bg-gold-50 border-l-4 border-gold-500' : ''
-            }`}
+            style={{
+              padding: '10px 12px',
+              borderRadius: '8px',
+              cursor: 'pointer',
+              fontSize: '14px',
+              color: '#374151',
+              backgroundColor: currentModel?.id === model.id ? '#fef3c7' : 'transparent',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              transition: 'background-color 150ms ease',
+            }}
+            onMouseEnter={(e) => {
+              if (currentModel?.id !== model.id) e.currentTarget.style.backgroundColor = '#f3f4f6';
+            }}
+            onMouseLeave={(e) => {
+              if (currentModel?.id !== model.id) e.currentTarget.style.backgroundColor = 'transparent';
+            }}
+            title={model.name || generateProjectName(model.id, index)}
           >
-            <div className="flex justify-between items-start">
-              <div className="flex-1">
-                <p className="text-sm font-medium" style={{ fontWeight: 'bold', fontSize: '14px' }}>
-                  {model.name || generateProjectName(model.id, index)}
-                </p>
-                <p className="text-xs text-gray-500">
-                  {formatFileSize(model.file_size)} • {model.formats.length} formatos
-                  {model.has_textures && ' • Con texturas'}
-                </p>
-              </div>
-              <div className="text-right">
-                <span className="text-xs text-gray-400">
-                  {formatDate(model.created_at)}
-                </span>
-                <div className="flex gap-1 mt-1">
-                  {model.formats.includes('glb') && (
-                    <span className="text-xs bg-green-100 text-green-700 px-1 rounded">
-                      GLB
-                    </span>
-                  )}
-                  {model.has_textures && (
-                    <span className="text-xs bg-blue-100 text-blue-700 px-1 rounded">
-                      PBR
-                    </span>
-                  )}
-                </div>
-              </div>
-            </div>
-          </button>
+            {model.name || generateProjectName(model.id, index)}
+          </div>
         ))}
       </div>
 
       {generatedModels.length === 0 && (
-        <div className="text-center py-4 text-gray-500">
-          <p className="text-sm">No hay modelos generados</p>
-          <p className="text-xs mt-1">Los modelos aparecerán aquí una vez generados</p>
+        <div style={{ textAlign: 'center', padding: '20px', color: '#9ca3af', fontSize: '14px' }}>
+          Sin modelos aún
         </div>
       )}
-
-      <button
-        className="w-full mt-3 px-3 py-2 text-sm text-white bg-gold-600 hover:bg-gold-700 rounded-lg font-medium transition-colors"
-        onClick={() => loadGeneratedModels()}
-      >
-        🔄 Actualizar lista
-      </button>
     </div>
   );
 };

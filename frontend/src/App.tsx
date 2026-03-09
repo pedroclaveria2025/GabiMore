@@ -20,6 +20,7 @@ function App() {
   const [singleImage, setSingleImage] = useState('');
   const [multiViewImages, setMultiViewImages] = useState<string[]>([]);
   const [flowQuality, setFlowQuality] = useState<'standard' | 'best'>('best');
+  const [engine3D, setEngine3D] = useState<'meshy' | 'tripo'>('meshy');
 
   // Estado del sidebar colapsable
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -79,6 +80,7 @@ function App() {
     setSingleImage('');
     setMultiViewImages([]);
     setFlowQuality('best');
+    setEngine3D('meshy');
     setResetKey(prev => prev + 1); // Trigger reset in TextTo3DFlow
   };
 
@@ -456,6 +458,8 @@ function App() {
                 setMultiViewImages={setMultiViewImages}
                 flowQuality={flowQuality}
                 setFlowQuality={setFlowQuality}
+                engine3D={engine3D}
+                setEngine3D={setEngine3D}
               />
             </div>
           </div>

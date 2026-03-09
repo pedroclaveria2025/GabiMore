@@ -5,3 +5,4 @@ __pycache__/
 venv/
 dist/
 .vite/
+backend/deepbump_cli/

@@ -22,6 +22,8 @@ interface TextTo3DFlowProps {
   setMultiViewImages: (v: string[]) => void;
   flowQuality: 'standard' | 'best';
   setFlowQuality: (v: 'standard' | 'best') => void;
+  engine3D: 'meshy' | 'tripo';
+  setEngine3D: (v: 'meshy' | 'tripo') => void;
 }
 
 export default function TextTo3DFlow({
@@ -41,7 +43,9 @@ export default function TextTo3DFlow({
   multiViewImages,
   setMultiViewImages,
   flowQuality,
-  setFlowQuality
+  setFlowQuality,
+  engine3D,
+  setEngine3D
 }: TextTo3DFlowProps) {
     // Estados temporales (permanecen en el componente)
     const [isLoading, setIsLoading] = useState(false);
@@ -239,11 +243,18 @@ export default function TextTo3DFlow({
 
         const imagesToUse = multiViewImages.length > 0 ? multiViewImages : [singleImage];
 
+        const generate3DEndpoint = engine3D === 'tripo'
+            ? 'http://localhost:8000/api/generate-3d-tripo'
+            : 'http://localhost:8000/api/generate-3d-from-urls';
+
         try {
-            const response = await fetch('http://localhost:8000/api/generate-3d-from-urls', {
+            const response = await fetch(generate3DEndpoint, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ image_urls: imagesToUse, quality: flowQuality }),
+                body: JSON.stringify({
+                    image_urls: imagesToUse,
+                    quality: flowQuality,  // Tripo ignora esto pero no molesta
+                }),
             });
 
             if (!response.ok) {
@@ -268,6 +279,7 @@ export default function TextTo3DFlow({
         setSingleImage('');
         setMultiViewImages([]);
         setFlowQuality('best');
+        setEngine3D('meshy');
         setError('');
         setIsLoading(false);
         setLoadingText('');
@@ -697,6 +709,39 @@ export default function TextTo3DFlow({
                                         <div style={{ fontWeight: 'bold', fontSize: '14px' }}>💎 Mejor Calidad</div>
                                         <div style={{ fontSize: '12px', color: '#666' }}>100K poly · ~4-6 min</div>
                                     </button>
+                                </div>
+
+                                {/* Selector de motor 3D */}
+                                <div style={{ marginBottom: '16px' }}>
+                                    <label style={{ display: 'block', fontSize: '13px', fontWeight: '600', marginBottom: '8px', color: '#374151' }}>
+                                        Motor de generación 3D
+                                    </label>
+                                    <div style={{ display: 'flex', gap: '8px' }}>
+                                        <button
+                                            onClick={() => setEngine3D('meshy')}
+                                            style={{
+                                                flex: 1, padding: '10px', borderRadius: '8px', cursor: 'pointer',
+                                                border: engine3D === 'meshy' ? '2px solid #f59e0b' : '2px solid #e5e7eb',
+                                                backgroundColor: engine3D === 'meshy' ? '#fffbeb' : '#fff',
+                                                textAlign: 'left',
+                                            }}
+                                        >
+                                            <div style={{ fontWeight: 'bold', fontSize: '13px' }}>Meshy</div>
+                                            <div style={{ fontSize: '11px', color: '#666' }}>300K poly máx · Probado</div>
+                                        </button>
+                                        <button
+                                            onClick={() => setEngine3D('tripo')}
+                                            style={{
+                                                flex: 1, padding: '10px', borderRadius: '8px', cursor: 'pointer',
+                                                border: engine3D === 'tripo' ? '2px solid #8b5cf6' : '2px solid #e5e7eb',
+                                                backgroundColor: engine3D === 'tripo' ? '#f5f3ff' : '#fff',
+                                                textAlign: 'left',
+                                            }}
+                                        >
+                                            <div style={{ fontWeight: 'bold', fontSize: '13px' }}>🆕 Tripo Ultra</div>
+                                            <div style={{ fontSize: '11px', color: '#666' }}>2M poly · JPEG · Vista frontal</div>
+                                        </button>
+                                    </div>
                                 </div>
 
                                 <button

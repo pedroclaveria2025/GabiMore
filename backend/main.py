@@ -29,6 +29,7 @@ from techsheet.generator import TechSheetGenerator
 from websocket_manager import manager
 from prompt_enhancer import PromptEnhancer
 from text_to_3d_pipeline import TextTo3DPipeline
+from tripo_generator import TripoGenerator
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +123,7 @@ techsheet_generator = TechSheetGenerator()
 # Inicializar (lazy)
 prompt_enhancer = None
 text_to_3d_pipeline = None
+tripo_generator = None
 
 def get_prompt_enhancer():
     global prompt_enhancer
@@ -134,6 +136,12 @@ def get_text_to_3d_pipeline():
     if text_to_3d_pipeline is None:
         text_to_3d_pipeline = TextTo3DPipeline()
     return text_to_3d_pipeline
+
+def get_tripo_generator():
+    global tripo_generator
+    if tripo_generator is None:
+        tripo_generator = TripoGenerator()
+    return tripo_generator
 
 @app.post("/api/enhance-refinement")
 async def enhance_refinement_endpoint(request: dict):
@@ -1182,6 +1190,55 @@ async def generate_3d_from_urls(request: dict):
     except Exception as e:
         logger.error(f"Error en generate-3d-from-urls: {e}")
         return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.post("/api/generate-3d-tripo")
+async def generate_3d_tripo(request: dict):
+    """
+    Genera modelo 3D usando Tripo API en vez de Meshy.
+
+    Request: {"image_urls": ["url1", ...]}
+    Response: {"model_url": "https://...", "task_id": "...", "job_id": "..."}
+    """
+    image_urls = request.get("image_urls", [])
+
+    if not image_urls:
+        return JSONResponse(status_code=400, content={"error": "image_urls requeridas"})
+
+    try:
+        generator = get_tripo_generator()
+
+        # Usar el nuevo método optimizado que selecciona la mejor imagen
+        result = await generator.generate_3d(image_urls)
+
+        if not result.get("model_url"):
+            return JSONResponse(status_code=500, content={"error": "Tripo no generó modelo"})
+
+        # Descargar el GLB desde Tripo para servirlo localmente
+        import uuid
+        job_id = str(uuid.uuid4())[:8]
+        output_dir = f"/tmp/gabimore_{job_id}"
+        os.makedirs(output_dir, exist_ok=True)
+
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            model_resp = await client.get(result["model_url"])
+            if model_resp.status_code == 200:
+                glb_path = f"{output_dir}/model.glb"
+                with open(glb_path, "wb") as f:
+                    f.write(model_resp.content)
+
+        return {
+            "model_url": f"/api/download/{job_id}/model.glb",
+            "tripo_model_url": result["model_url"],
+            "rendered_image_url": result.get("rendered_image_url", ""),
+            "task_id": result["task_id"],
+            "job_id": job_id,
+        }
+
+    except Exception as e:
+        logger.error(f"Error en generate-3d-tripo: {e}")
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
 
 @app.post("/api/generate-model-name")
 async def generate_model_name(request: dict):

@@ -1380,24 +1380,17 @@ async def generate_3d_tripo(request: dict):
         if not result.get("model_url"):
             return JSONResponse(status_code=500, content={"error": "Tripo no generó modelo"})
 
-        # Descargar el GLB desde Tripo para servirlo localmente
-        import uuid
-        job_id = str(uuid.uuid4())[:8]
-        output_dir = f"/tmp/gabimore_{job_id}"
-        os.makedirs(output_dir, exist_ok=True)
-
-        logger.info(f"Descargando modelo desde: {result['model_url']}")
+        # Descargar el GLB usando helper compartido
+        from job_utils import save_model_from_url
+        download_info = await save_model_from_url(
+            remote_url=result["model_url"],
+            filename="model.glb",
+            timeout=120.0,
+        )
+        job_id = download_info["job_id"]
+        output_dir = download_info["job_dir"]
 
         async with httpx.AsyncClient(timeout=120.0) as client:
-            # Descargar y guardar el modelo GLB
-            model_resp = await client.get(result["model_url"])
-            if model_resp.status_code == 200:
-                glb_path = f"{output_dir}/model.glb"
-                with open(glb_path, "wb") as f:
-                    f.write(model_resp.content)
-                logger.info(f"Modelo descargado exitosamente: {glb_path}")
-            else:
-                logger.error(f"Error descargando modelo: {model_resp.status_code}")
 
             # Guardar la primera imagen original para permitir identificación posterior
             if image_urls:
@@ -1444,7 +1437,7 @@ async def generate_3d_tripo(request: dict):
                     # Continue without failing - the model is still valid
 
         return {
-            "model_url": f"/api/download/{job_id}/model.glb",
+            "model_url": download_info["public_url"],
             "tripo_model_url": result["model_url"],
             "rendered_image_url": result.get("rendered_image_url", ""),
             "task_id": result["task_id"],
@@ -1624,28 +1617,19 @@ async def generate_3d_hunyuan(request: dict):
             enable_pbr=True,
         )
 
-        # Descargar GLB a /tmp
-        import uuid
-        job_id = uuid.uuid4().hex[:12]
-        job_dir = f"/tmp/gabimore_{job_id}"
-        os.makedirs(job_dir, exist_ok=True)
-
-        glb_path = f"{job_dir}/model.glb"
-        async with httpx.AsyncClient(timeout=180.0) as client:
-            resp = await client.get(result["glb_url"])
-            resp.raise_for_status()
-            with open(glb_path, "wb") as f:
-                f.write(resp.content)
-
-        public_url = f"http://localhost:8000/api/download/{job_id}/model.glb"
-        file_size_mb = os.path.getsize(glb_path) / (1024 * 1024)
-        logger.info(f"Hunyuan3D GLB descargado: {public_url} ({file_size_mb:.1f} MB)")
+        # Descargar GLB usando helper compartido
+        from job_utils import save_model_from_url
+        download_info = await save_model_from_url(
+            remote_url=result["glb_url"],
+            filename="model.glb",
+            timeout=180.0,
+        )
 
         return {
-            "model_url": public_url,
-            "glb_url": public_url,
+            "model_url": download_info["public_url"],
+            "glb_url": download_info["public_url"],
             "preview_url": result.get("preview_url", ""),
-            "job_id": job_id,
+            "job_id": download_info["job_id"],
             "engine": "hunyuan3d-v3.1-pro",
         }
     except Exception as e:

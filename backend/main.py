@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-from fastapi import FastAPI, File, UploadFile, HTTPException, WebSocket, WebSocketDisconnect, BackgroundTasks, Form
+from fastapi import FastAPI, File, UploadFile, HTTPException, WebSocket, WebSocketDisconnect, BackgroundTasks, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
@@ -560,8 +560,8 @@ async def get_model(model_id: str):
     else:
         raise HTTPException(status_code=404, detail="Model not found")
 
-@app.get("/api/download/{job_id}/{filename}")
-async def download_file(job_id: str, filename: str):
+@app.api_route("/api/download/{job_id}/{filename}", methods=["GET", "HEAD"])
+async def download_file(job_id: str, filename: str, request: Request):
     """Serve files downloaded from Meshy API or download if not cached locally"""
     import httpx
 
@@ -578,6 +578,19 @@ async def download_file(job_id: str, filename: str):
             media_type = "application/octet-stream"
         else:
             media_type = "application/octet-stream"
+
+        # For HEAD requests, return headers without body
+        if request.method == "HEAD":
+            from fastapi import Response
+            response = Response(
+                content="",
+                media_type=media_type,
+                headers={
+                    "Content-Disposition": f"attachment; filename={filename}",
+                    "Content-Length": str(os.path.getsize(file_path))
+                }
+            )
+            return response
 
         return FileResponse(
             file_path,
@@ -634,6 +647,19 @@ async def download_file(job_id: str, filename: str):
                 media_type = "application/octet-stream"
             else:
                 media_type = "application/octet-stream"
+
+            # For HEAD requests, return headers without body
+            if request.method == "HEAD":
+                from fastapi import Response
+                response = Response(
+                    content="",
+                    media_type=media_type,
+                    headers={
+                        "Content-Disposition": f"attachment; filename={filename}",
+                        "Content-Length": str(os.path.getsize(file_path))
+                    }
+                )
+                return response
 
             return FileResponse(
                 file_path,
@@ -1690,7 +1716,7 @@ async def generate_validated_views(request: dict):
                     img_b64 = b64_module.b64encode(img_resp.content).decode("utf-8")
 
                 validation = anthropic_client.messages.create(
-                    model="claude-3-5-sonnet-20241022",
+                    model="claude-sonnet-4-5",
                     max_tokens=100,
                     messages=[{
                         "role": "user",

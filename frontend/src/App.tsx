@@ -20,7 +20,7 @@ function App() {
   const [singleImage, setSingleImage] = useState('');
   const [multiViewImages, setMultiViewImages] = useState<string[]>([]);
   const [flowQuality, setFlowQuality] = useState<'standard' | 'best'>('best');
-  const [engine3D, setEngine3D] = useState<'meshy' | 'tripo'>('meshy');
+  const [engine3D, setEngine3D] = useState<'meshy' | 'tripo' | 'hunyuan'>('meshy');
 
   // Estado del sidebar colapsable
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -120,8 +120,8 @@ function App() {
       { id: 1, name: 'Descripción', icon: '✏️' },
       { id: 2, name: 'Prompt IA', icon: '🤖' },
       { id: 3, name: 'Imagen', icon: '🎨' },
-      { id: 4, name: 'Multi-vista', icon: '📐' },
-      { id: 5, name: 'Modelo 3D', icon: '🎯' }
+      { id: 4, name: 'Modelo 3D', icon: '🎯' },
+      { id: 5, name: 'Visualizar', icon: '👁️' }
     ];
 
     const canGoToStep = (stepId: number) => {

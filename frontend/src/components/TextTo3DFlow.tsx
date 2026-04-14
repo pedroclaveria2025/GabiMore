@@ -22,8 +22,8 @@ interface TextTo3DFlowProps {
   setMultiViewImages: (v: string[]) => void;
   flowQuality: 'standard' | 'best';
   setFlowQuality: (v: 'standard' | 'best') => void;
-  engine3D: 'meshy' | 'tripo';
-  setEngine3D: (v: 'meshy' | 'tripo') => void;
+  engine3D: 'meshy' | 'tripo' | 'hunyuan';
+  setEngine3D: (v: 'meshy' | 'tripo' | 'hunyuan') => void;
 }
 
 export default function TextTo3DFlow({
@@ -186,54 +186,6 @@ export default function TextTo3DFlow({
         }
     };
 
-    const handleGenerateMultiViews = async () => {
-        if (!singleImage) {
-            setError('No hay imagen base para generar vistas multi-ángulo');
-            return;
-        }
-
-        if (!enhancedPrompt.trim()) {
-            setError('No hay prompt para generar vistas adicionales');
-            return;
-        }
-
-        setIsLoading(true);
-        setLoadingText('Generando 4 vistas consistentes de la misma joya...');
-        setError('');
-        onStepChange(4);
-
-        try {
-            const response = await fetch('http://localhost:8000/api/generate-validated-views', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    image_url: singleImage,
-                    prompt: enhancedPrompt
-                }),
-            });
-
-            if (!response.ok) {
-                const err = await response.json();
-                throw new Error(err.error || 'Error al generar vistas multi-ángulo');
-            }
-
-            const data = await response.json();
-            if (data.image_urls && data.image_urls.length > 0) {
-                // Grid de 4 imágenes: original + 3 vistas nuevas
-                const allImages = [singleImage, ...data.image_urls.slice(0, 3)];
-                setMultiViewImages(allImages);
-                onStepChange(4); // Stay on step 4 to show multi-view grid
-            } else {
-                throw new Error('No se generaron vistas multi-ángulo');
-            }
-        } catch (e: any) {
-            setError(e.message);
-            onStepChange(3);
-        } finally {
-            setIsLoading(false);
-            setLoadingText('');
-        }
-    };
 
     // === PASO 4: GENERAR MODELO 3D ===
     const handleGenerate3D = async () => {
@@ -245,6 +197,8 @@ export default function TextTo3DFlow({
 
         const generate3DEndpoint = engine3D === 'tripo'
             ? 'http://localhost:8000/api/generate-3d-tripo'
+            : engine3D === 'hunyuan'
+            ? 'http://localhost:8000/api/generate-3d-hunyuan'
             : 'http://localhost:8000/api/generate-3d-from-urls';
 
         try {
@@ -555,10 +509,10 @@ export default function TextTo3DFlow({
                                     🔄 Regenerar imagen
                                 </button>
                                 <button
-                                    onClick={handleGenerateMultiViews}
+                                    onClick={() => onStepChange(4)}
                                     disabled={isLoading || isRefining}
                                     style={{
-                                        padding: '10px 20px',
+                                        padding: '12px 24px',
                                         backgroundColor: '#f59e0b',
                                         color: 'white',
                                         border: 'none',
@@ -568,23 +522,7 @@ export default function TextTo3DFlow({
                                         cursor: 'pointer',
                                     }}
                                 >
-                                    📐 Generar más vistas
-                                </button>
-                                <button
-                                    onClick={handleGenerate3D}
-                                    disabled={isLoading || isRefining}
-                                    style={{
-                                        padding: '10px 20px',
-                                        backgroundColor: '#059669',
-                                        color: 'white',
-                                        border: 'none',
-                                        borderRadius: '8px',
-                                        fontSize: '14px',
-                                        fontWeight: 'bold',
-                                        cursor: 'pointer',
-                                    }}
-                                >
-                                    🚀 Generar 3D ahora
+                                    🚀 Seleccionar Motor 3D
                                 </button>
                             </div>
                         </div>
@@ -620,13 +558,13 @@ export default function TextTo3DFlow({
                             {/* Grid de 4 vistas */}
                             <div style={{
                                 display: 'grid',
-                                gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))',
+                                gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
                                 gap: '12px',
                                 marginBottom: '32px',
                             }}>
                                 {multiViewImages.map((imageUrl, index) => {
-                                    const viewLabels = ['PERSPECTIVE', 'TOP', 'FRONT', 'RIGHT'];
-                                    const viewDescriptions = ['imagen original', 'vista cenital', 'vista frontal', 'vista lateral'];
+                                    const viewLabels = ['PERSPECTIVE', 'FRONT', 'FRONT-RIGHT', 'RIGHT', 'BACK', 'LEFT', 'FRONT-LEFT'];
+                                    const viewDescriptions = ['imagen original', '0°', '60°', '120°', '180°', '240°', '300°'];
 
                                     return (
                                         <div key={index} style={{
@@ -741,6 +679,18 @@ export default function TextTo3DFlow({
                                             <div style={{ fontWeight: 'bold', fontSize: '13px' }}>🆕 Tripo Ultra</div>
                                             <div style={{ fontSize: '11px', color: '#666' }}>2M poly · JPEG · Vista frontal</div>
                                         </button>
+                                        <button
+                                            onClick={() => setEngine3D('hunyuan')}
+                                            style={{
+                                                flex: 1, padding: '10px', borderRadius: '8px', cursor: 'pointer',
+                                                border: engine3D === 'hunyuan' ? '2px solid #059669' : '2px solid #e5e7eb',
+                                                backgroundColor: engine3D === 'hunyuan' ? '#ecfdf5' : '#fff',
+                                                textAlign: 'left',
+                                            }}
+                                        >
+                                            <div style={{ fontWeight: 'bold', fontSize: '13px' }}>🔥 Hunyuan 3D Pro</div>
+                                            <div style={{ fontSize: '11px', color: '#666' }}>2M poly · PBR · Mejor calidad</div>
+                                        </button>
                                     </div>
                                 </div>
 
@@ -764,55 +714,126 @@ export default function TextTo3DFlow({
                             </div>
                         </div>
                     ) : (
-                        <div style={{ textAlign: 'center', padding: '40px' }}>
-                            <div style={{ fontSize: '48px', marginBottom: '16px' }}>📐</div>
-                            <h3 style={{ fontSize: '18px', fontWeight: 'bold', marginBottom: '8px', color: '#333' }}>
-                                Vistas Multi-ángulo
-                            </h3>
-                            <p style={{ color: '#666', fontSize: '14px', marginBottom: '24px' }}>
-                                Las vistas multi-ángulo no están disponibles. Esto puede ocurrir si navegaste directamente a este paso.
-                            </p>
-                            <div style={{ display: 'flex', gap: '12px', justifyContent: 'center', flexWrap: 'wrap' }}>
+                        <div>
+                            <div style={{ textAlign: 'center', marginBottom: '32px' }}>
+                                <div style={{ fontSize: '48px', marginBottom: '16px' }}>🚀</div>
+                                <h3 style={{ fontSize: '18px', fontWeight: 'bold', marginBottom: '8px', color: '#333' }}>
+                                    Generar Modelo 3D
+                                </h3>
+                                <p style={{ color: '#666', fontSize: '14px' }}>
+                                    Elige tu motor de generación 3D preferido
+                                </p>
+                            </div>
+
+                            {/* Controles */}
+                            <div style={{ maxWidth: '600px', margin: '0 auto' }}>
+                                {/* Selector de calidad */}
+                                <div style={{ display: 'flex', gap: '12px', marginBottom: '20px' }}>
+                                    <button
+                                        onClick={() => setFlowQuality('standard')}
+                                        style={{
+                                            flex: 1, padding: '12px', borderRadius: '8px', cursor: 'pointer',
+                                            border: flowQuality === 'standard' ? '2px solid #f59e0b' : '2px solid #e5e7eb',
+                                            backgroundColor: flowQuality === 'standard' ? '#fffbeb' : '#fff',
+                                            textAlign: 'left',
+                                        }}
+                                    >
+                                        <div style={{ fontWeight: 'bold', fontSize: '14px' }}>⚡ Estándar</div>
+                                        <div style={{ fontSize: '12px', color: '#666' }}>30K poly · ~2-3 min</div>
+                                    </button>
+                                    <button
+                                        onClick={() => setFlowQuality('best')}
+                                        style={{
+                                            flex: 1, padding: '12px', borderRadius: '8px', cursor: 'pointer',
+                                            border: flowQuality === 'best' ? '2px solid #f59e0b' : '2px solid #e5e7eb',
+                                            backgroundColor: flowQuality === 'best' ? '#fffbeb' : '#fff',
+                                            textAlign: 'left',
+                                        }}
+                                    >
+                                        <div style={{ fontWeight: 'bold', fontSize: '14px' }}>💎 Mejor Calidad</div>
+                                        <div style={{ fontSize: '12px', color: '#666' }}>100K poly · ~4-6 min</div>
+                                    </button>
+                                </div>
+
+                                {/* Selector de motor 3D */}
+                                <div style={{ marginBottom: '16px' }}>
+                                    <label style={{ display: 'block', fontSize: '13px', fontWeight: '600', marginBottom: '8px', color: '#374151' }}>
+                                        Motor de generación 3D
+                                    </label>
+                                    <div style={{ display: 'flex', gap: '8px' }}>
+                                        <button
+                                            onClick={() => setEngine3D('meshy')}
+                                            style={{
+                                                flex: 1, padding: '10px', borderRadius: '8px', cursor: 'pointer',
+                                                border: engine3D === 'meshy' ? '2px solid #f59e0b' : '2px solid #e5e7eb',
+                                                backgroundColor: engine3D === 'meshy' ? '#fffbeb' : '#fff',
+                                                textAlign: 'left',
+                                            }}
+                                        >
+                                            <div style={{ fontWeight: 'bold', fontSize: '13px' }}>Meshy</div>
+                                            <div style={{ fontSize: '11px', color: '#666' }}>300K poly máx · Probado</div>
+                                        </button>
+                                        <button
+                                            onClick={() => setEngine3D('tripo')}
+                                            style={{
+                                                flex: 1, padding: '10px', borderRadius: '8px', cursor: 'pointer',
+                                                border: engine3D === 'tripo' ? '2px solid #8b5cf6' : '2px solid #e5e7eb',
+                                                backgroundColor: engine3D === 'tripo' ? '#f5f3ff' : '#fff',
+                                                textAlign: 'left',
+                                            }}
+                                        >
+                                            <div style={{ fontWeight: 'bold', fontSize: '13px' }}>🆕 Tripo Ultra</div>
+                                            <div style={{ fontSize: '11px', color: '#666' }}>2M poly · JPEG · Vista frontal</div>
+                                        </button>
+                                        <button
+                                            onClick={() => setEngine3D('hunyuan')}
+                                            style={{
+                                                flex: 1, padding: '10px', borderRadius: '8px', cursor: 'pointer',
+                                                border: engine3D === 'hunyuan' ? '2px solid #059669' : '2px solid #e5e7eb',
+                                                backgroundColor: engine3D === 'hunyuan' ? '#ecfdf5' : '#fff',
+                                                textAlign: 'left',
+                                            }}
+                                        >
+                                            <div style={{ fontWeight: 'bold', fontSize: '13px' }}>🔥 Hunyuan 3D Pro</div>
+                                            <div style={{ fontSize: '11px', color: '#666' }}>2M poly · PBR · Mejor calidad</div>
+                                        </button>
+                                    </div>
+                                </div>
+
                                 <button
-                                    onClick={() => onStepChange(3)}
+                                    onClick={handleGenerate3D}
+                                    disabled={isLoading}
                                     style={{
-                                        padding: '12px 20px',
-                                        backgroundColor: '#8b5cf6',
+                                        width: '100%',
+                                        padding: '16px',
+                                        backgroundColor: '#f59e0b',
                                         color: 'white',
                                         border: 'none',
                                         borderRadius: '8px',
-                                        fontSize: '14px',
+                                        fontSize: '16px',
                                         fontWeight: 'bold',
                                         cursor: 'pointer',
-                                        display: 'flex',
-                                        alignItems: 'center',
-                                        gap: '8px'
                                     }}
                                 >
-                                    ← Volver a Imagen
+                                    🚀 Generar Modelo 3D
                                 </button>
-                                {singleImage && (
+
+                                <div style={{ textAlign: 'center', marginTop: '16px' }}>
                                     <button
-                                        onClick={handleGenerateMultiView}
-                                        disabled={isLoading}
+                                        onClick={() => onStepChange(3)}
                                         style={{
-                                            padding: '12px 20px',
-                                            backgroundColor: '#f59e0b',
-                                            color: 'white',
-                                            border: 'none',
-                                            borderRadius: '8px',
-                                            fontSize: '14px',
-                                            fontWeight: 'bold',
+                                            padding: '8px 16px',
+                                            backgroundColor: 'transparent',
+                                            color: '#666',
+                                            border: '1px solid #e5e7eb',
+                                            borderRadius: '6px',
+                                            fontSize: '12px',
                                             cursor: 'pointer',
-                                            opacity: isLoading ? 0.7 : 1,
-                                            display: 'flex',
-                                            alignItems: 'center',
-                                            gap: '8px'
                                         }}
                                     >
-                                        📐 Generar Vistas Multi-ángulo
+                                        ← Volver a Imagen
                                     </button>
-                                )}
+                                </div>
                             </div>
                         </div>
                     )}

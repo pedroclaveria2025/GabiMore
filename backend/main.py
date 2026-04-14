@@ -30,6 +30,7 @@ from websocket_manager import manager
 from prompt_enhancer import PromptEnhancer
 from text_to_3d_pipeline import TextTo3DPipeline
 from tripo_generator import TripoGenerator
+# TEMPORARY DISABLE: from gpt_image_generator import generate_image as gpt_generate_image, edit_image as gpt_edit_image
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +143,24 @@ def get_tripo_generator():
     if tripo_generator is None:
         tripo_generator = TripoGenerator()
     return tripo_generator
+
+async def _save_generated_image(image_bytes: bytes, job_id: str = None) -> tuple[str, str]:
+    """
+    Guarda imagen PNG generada en /tmp y devuelve (file_path, public_url).
+    """
+    import uuid
+    if not job_id:
+        job_id = uuid.uuid4().hex[:12]
+
+    job_dir = f"/tmp/gabimore_{job_id}"
+    os.makedirs(job_dir, exist_ok=True)
+    file_path = f"{job_dir}/image.png"
+
+    with open(file_path, "wb") as f:
+        f.write(image_bytes)
+
+    public_url = f"http://localhost:8000/api/download/{job_id}/image.png"
+    return file_path, public_url
 
 @app.post("/api/enhance-refinement")
 async def enhance_refinement_endpoint(request: dict):
@@ -672,110 +691,57 @@ async def download_file(job_id: str, filename: str, request: Request):
         raise HTTPException(status_code=500, detail=f"Error downloading model: {str(e)}")
 
 @app.post("/api/refine-image")
-async def refine_image_endpoint(request: dict):
+async def refine_image(request: dict):
     """
-    Aplica modificaciones a una imagen usando Meshy Image-to-Image.
-
-    Args:
-        {
-            "image_url": "URL de la imagen original",
-            "refinement_prompt": "Prompt optimizado para los cambios"
-        }
-
-    Returns:
-        {"refined_image_url": "URL de la imagen modificada"}
+    Refina una imagen existente usando GPT Image edit.
     """
+    image_url = request.get("image_url", "")
+    refinement_prompt = request.get("prompt", "") or request.get("refinement", "")
+
+    if not image_url or not refinement_prompt:
+        return JSONResponse(status_code=400, content={"error": "image_url y prompt requeridos"})
+
     try:
-        image_url = request.get("image_url", "").strip()
-        refinement_prompt = request.get("refinement_prompt", "").strip()
+        # Convertir localhost URL a path local
+        if "localhost" in image_url or "127.0.0.1" in image_url:
+            parts = image_url.split("/api/download/")
+            if len(parts) == 2:
+                local_path = f"/tmp/gabimore_{parts[1]}"
+                if not os.path.exists(local_path):
+                    return JSONResponse(status_code=404, content={"error": f"Imagen no encontrada: {local_path}"})
+            else:
+                return JSONResponse(status_code=400, content={"error": "URL inválida"})
+        else:
+            # Descargar imagen remota a /tmp
+            import uuid
+            import httpx
+            tmp_path = f"/tmp/gabimore_refine_{uuid.uuid4().hex[:8]}.png"
+            async with httpx.AsyncClient(timeout=30.0) as dl:
+                resp = await dl.get(image_url)
+                resp.raise_for_status()
+                with open(tmp_path, "wb") as f:
+                    f.write(resp.content)
+            local_path = tmp_path
 
-        if not image_url or not refinement_prompt:
-            raise HTTPException(
-                status_code=400,
-                detail="Faltan image_url y/o refinement_prompt"
-            )
+        logger.info(f"Refinando imagen {local_path} con prompt: {refinement_prompt[:100]}")
 
-        # Configurar headers para Meshy API
-        meshy_key = os.getenv("MESHY_API_KEY")
-        if not meshy_key:
-            raise HTTPException(status_code=500, detail="MESHY_API_KEY no configurada")
+        # Lazy import para evitar bloqueo en startup
+        from gpt_image_generator import edit_image as gpt_edit_image
 
-        headers = {
-            "Authorization": f"Bearer {meshy_key}",
-            "Content-Type": "application/json"
-        }
+        refined_bytes = await gpt_edit_image(
+            prompt=refinement_prompt,
+            reference_image_path=local_path,
+            size="1024x1024",
+            quality="high",
+        )
 
-        # Payload para Meshy Image-to-Image
-        payload = {
-            "reference_image_urls": [image_url],
-            "prompt": refinement_prompt,
-            "ai_model": "nano-banana-pro",
-            "art_style": "realistic",
-            "negative_prompt": "distorted, blurry, low quality, watermark, text, signature"
-        }
+        _, public_url = await _save_generated_image(refined_bytes)
+        # Frontend expects refined_image_url
+        return {"refined_image_url": public_url}
 
-        # Crear tarea en Meshy
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            response = await client.post(
-                "https://api.meshy.ai/openapi/v1/image-to-image",
-                headers=headers,
-                json=payload
-            )
-
-        if response.status_code not in [200, 202]:
-            raise HTTPException(
-                status_code=500,
-                detail=f"Error en Meshy Image-to-Image: {response.text}"
-            )
-
-        task_data = response.json()
-        task_id = task_data["result"]
-
-        # Polling hasta completar
-        poll_url = f"https://api.meshy.ai/openapi/v1/image-to-image/{task_id}"
-        max_wait = 120.0
-        poll_interval = 5.0
-        start_time = time.time()
-
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            while True:
-                if time.time() - start_time > max_wait:
-                    raise HTTPException(
-                        status_code=408,
-                        detail="Timeout esperando refinamiento de imagen"
-                    )
-
-                poll_response = await client.get(poll_url, headers=headers)
-                poll_response.raise_for_status()
-                task = poll_response.json()
-
-                status = task.get("status", "UNKNOWN")
-                logger.info(f"Refine image polling: {status}")
-
-                if status == "SUCCEEDED":
-                    refined_url = task.get("result", "")
-                    if not refined_url:
-                        raise HTTPException(
-                            status_code=500,
-                            detail="Meshy no devolvió URL de imagen refinada"
-                        )
-
-                    return {"refined_image_url": refined_url}
-
-                elif status in ["FAILED", "EXPIRED"]:
-                    error_msg = task.get("task_error", {})
-                    raise HTTPException(
-                        status_code=500,
-                        detail=f"Refinamiento falló: {error_msg}"
-                    )
-
-                await asyncio.sleep(poll_interval)
-
-    except HTTPException:
-        raise
     except Exception as e:
-        logger.error(f"Error en refine-image: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Error refinando imagen: {e}")
+        return JSONResponse(status_code=500, content={"error": str(e)})
 
 @app.get("/list-models")
 async def list_generated_models():
@@ -1257,31 +1223,39 @@ async def generate_from_text(
 @app.post("/api/generate-image")
 async def generate_image(request: dict):
     """
-    ENDPOINT: Genera imagen(es) con Meshy Text-to-Image.
-
-    Request: {"prompt": "...", "generate_multi_view": false}
-    Response: {"image_urls": ["https://..."]}
-
-    Coste: 9 créditos
+    Genera imagen de joyería usando GPT Image (gpt-image-1).
+    Reemplaza a Meshy Nano Banana Pro.
     """
+    logger.info(f"=== INICIO generate_image endpoint ===")
     prompt = request.get("prompt", "")
-    generate_multi_view = request.get("generate_multi_view", False)
+    logger.info(f"Prompt recibido: {prompt[:100]}")
 
-    if not prompt.strip():
-        return JSONResponse(status_code=400, content={"error": "Prompt vacío"})
+    if not prompt:
+        logger.info("Error: prompt vacío")
+        return JSONResponse(status_code=400, content={"error": "prompt requerido"})
 
     try:
-        pipeline = get_text_to_3d_pipeline()
-        result = await pipeline.generate_image(
+        # Lazy import para evitar bloqueo en startup
+        from gpt_image_generator import generate_image as gpt_generate_image
+
+        logger.info(f"Generando imagen con GPT Image: {prompt[:100]}...")
+
+        # GPT Image acepta prompts largos, no hay límite de 600 chars
+        image_bytes = await gpt_generate_image(
             prompt=prompt,
-            ai_model="nano-banana-pro",
-            generate_multi_view=generate_multi_view
+            size="1024x1024",
+            quality="high",
         )
 
-        return {"image_urls": result["image_urls"]}
+        # Guardar y devolver URL
+        file_path, public_url = await _save_generated_image(image_bytes)
+
+        logger.info(f"Imagen generada: {public_url}")
+        # Frontend expects image_urls (plural) as array
+        return {"image_urls": [public_url], "file_path": file_path}
 
     except Exception as e:
-        logger.error(f"Error en generate-image: {e}")
+        logger.error(f"Error generando imagen con GPT Image: {e}")
         return JSONResponse(status_code=500, content={"error": str(e)})
 
 
@@ -1587,179 +1561,6 @@ async def _convert_localhost_to_base64(url: str) -> str:
     return url
 
 
-@app.post("/api/generate-validated-views")
-async def generate_validated_views(request: dict):
-    """
-    Genera 3 vistas validadas por Claude Vision.
-    Para cada vista (TOP, FRONT, RIGHT):
-    1. Genera imagen con Meshy
-    2. Claude Vision verifica si el ángulo es correcto
-    3. Si no, regenera con prompt ajustado (máx 3 intentos)
-    """
-    image_url = request.get("image_url", "")
-    prompt = request.get("prompt", "")
-
-    if not image_url:
-        return JSONResponse(status_code=400, content={"error": "image_url requerida"})
-
-    # Primero: Pedimos a Claude que DESCRIBA la joya de la imagen original
-    # Esto es crucial para generar vistas coherentes
-    if not prompt:
-        prompt = "jewelry piece"
-
-    from anthropic import Anthropic
-    anthropic_client = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
-
-    headers = {
-        "Authorization": f"Bearer {os.getenv('MESHY_API_KEY')}",
-        "Content-Type": "application/json",
-    }
-
-    # Convertir localhost a base64 si es necesario
-    original_image_url = image_url
-    if "localhost" in image_url or "127.0.0.1" in image_url:
-        original_image_url = await _convert_localhost_to_base64(image_url)
-
-    # Definir las 3 vistas con criterios de validación
-    views = [
-        {
-            "name": "TOP",
-            "prompt_suffix": "Viewed from DIRECTLY ABOVE, looking STRAIGHT DOWN at the ring lying flat on a surface. The camera is positioned vertically above the ring pointing downward. The ring band forms a COMPLETE CIRCLE or OVAL shape visible from above, like looking down at a donut. The decorative top/medallion is visible in the center-top of the circular band. Clean white background, studio lighting, sharp focus, 8K",
-            "validation": "Is this image showing a ring from DIRECTLY ABOVE, looking STRAIGHT DOWN? Key check: can I see the ring band forming a complete CIRCULAR or OVAL shape, like looking down at a donut lying flat? The ring hole/opening should be clearly visible. If I mainly see the front face of a medallion/setting without seeing the circular band shape, this is NOT a top view. Answer only YES or NO."
-        },
-        {
-            "name": "FRONT",
-            "prompt_suffix": "Viewed from DIRECTLY IN FRONT at eye level, looking STRAIGHT at the decorative face/medallion/setting of the ring. The camera is level and centered on the front face. The ring band extends to the LEFT and RIGHT sides symmetrically. The decorative element (medallion, stone, setting) faces the camera directly. Clean white background, studio lighting, sharp focus, 8K",
-            "validation": "Is this image showing a ring from DIRECTLY IN FRONT at eye level, with the decorative face/medallion/setting facing the camera? Key check: the ring band should extend to both LEFT and RIGHT sides symmetrically, and the decorative front face should be clearly visible facing forward. If the view is from above or from the side, this is NOT a front view. Answer only YES or NO."
-        },
-        {
-            "name": "RIGHT",
-            "prompt_suffix": "Viewed from the RIGHT SIDE at eye level, showing the thin PROFILE SILHOUETTE of the ring. The camera is positioned at 90 degrees to the right. Shows the THICKNESS of the band and the HEIGHT of any setting/medallion rising above it. The front decorative face is NOT visible — only the thin side edge. Like looking at a coin from the side. Clean white background, studio lighting, sharp focus, 8K",
-            "validation": "Is this image showing a ring from the SIDE, showing its thin PROFILE? Key check: I should see the THICKNESS of the band and how tall any setting/medallion rises above it. The front face of any medallion/decoration should NOT be visible — only the thin edge. If I can clearly see the front decorative face, this is NOT a side view. Answer only YES or NO."
-        },
-    ]
-
-    validated_urls = []
-
-    for view in views:
-        logger.info(f"=== Generando vista {view['name']} ===")
-
-        view_url = None
-        generated_url = None
-
-        for attempt in range(3):
-            # Generar la imagen con Text-to-Image
-            # Usamos el prompt descriptivo de la joya + instrucciones de ángulo
-            # Cortamos el prompt base para que quepa con las instrucciones de ángulo
-            base = prompt[:200]  # Máx 200 chars del prompt base
-            full_prompt = f"{base}. {view['prompt_suffix']}"
-            if len(full_prompt) > 600:
-                full_prompt = full_prompt[:597] + "..."
-
-            logger.info(f"Vista {view['name']} intento {attempt+1}, prompt: {full_prompt[:100]}...")
-
-            # Generar con Text-to-Image
-            payload = {
-                "ai_model": "nano-banana-pro",
-                "prompt": full_prompt,
-                "generate_multi_view": False,
-            }
-
-            async with httpx.AsyncClient(timeout=120.0) as client:
-                resp = await client.post(
-                    "https://api.meshy.ai/openapi/v1/text-to-image",
-                    headers=headers,
-                    json=payload,
-                )
-
-                if resp.status_code not in (200, 201, 202):
-                    logger.error(f"Meshy error: {resp.text}")
-                    continue
-
-                task_id = resp.json()["result"]
-
-                # Polling
-                import time as time_module
-                start = time_module.time()
-                generated_url = None
-                while time_module.time() - start < 120:
-                    status_resp = await client.get(
-                        f"https://api.meshy.ai/openapi/v1/text-to-image/{task_id}",
-                        headers=headers,
-                    )
-                    task = status_resp.json()
-                    if task["status"] == "SUCCEEDED":
-                        urls = task.get("image_urls", [])
-                        if urls:
-                            generated_url = urls[0]
-                        break
-                    if task["status"] in ("FAILED", "EXPIRED", "CANCELED"):
-                        break
-                    await asyncio.sleep(3)
-
-                if not generated_url:
-                    logger.error(f"Vista {view['name']} intento {attempt+1} falló en generación")
-                    continue
-
-            # VALIDAR con Claude Vision
-            logger.info(f"Validando vista {view['name']} con Claude Vision...")
-            try:
-                # Descargar la imagen generada para enviarla a Claude
-                async with httpx.AsyncClient(timeout=30.0) as dl_client:
-                    img_resp = await dl_client.get(generated_url)
-                    if img_resp.status_code != 200:
-                        logger.error(f"No se pudo descargar imagen para validar")
-                        view_url = generated_url  # Usar sin validar
-                        break
-
-                    import base64 as b64_module
-                    img_b64 = b64_module.b64encode(img_resp.content).decode("utf-8")
-
-                validation = anthropic_client.messages.create(
-                    model="claude-sonnet-4-5",
-                    max_tokens=100,
-                    messages=[{
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "image",
-                                "source": {"type": "base64", "media_type": "image/jpeg", "data": img_b64},
-                            },
-                            {"type": "text", "text": view["validation"]},
-                        ],
-                    }],
-                )
-
-                answer = validation.content[0].text.strip().upper()
-                logger.info(f"Validación {view['name']}: {answer[:80]}")
-
-                if answer.startswith("YES"):
-                    view_url = generated_url
-                    logger.info(f"Vista {view['name']} APROBADA en intento {attempt+1}")
-                    break
-                else:
-                    logger.info(f"Vista {view['name']} RECHAZADA en intento {attempt+1}: {answer[:80]}")
-                    # Siguiente intento con prompt más agresivo
-                    continue
-
-            except Exception as e:
-                logger.error(f"Error validando: {e}")
-                view_url = generated_url  # Usar sin validar si Claude falla
-                break
-
-        # Si después de 3 intentos no se validó, usar la última generada
-        if not view_url and generated_url:
-            view_url = generated_url
-            logger.warning(f"Vista {view['name']} no validada, usando última generada")
-
-        if view_url:
-            validated_urls.append(view_url)
-            logger.info(f"Vista {view['name']} final: {view_url[:60]}...")
-
-    if not validated_urls:
-        return JSONResponse(status_code=500, content={"error": "No se generó ninguna vista"})
-
-    return {"image_urls": validated_urls}
 
 @app.get("/supported-formats")
 async def get_supported_formats():
@@ -1771,6 +1572,85 @@ async def get_supported_formats():
         "setting_styles": list(settings.SETTING_STYLES.keys()),
         "finish_types": list(settings.FINISH_TYPES.keys())
     }
+
+# ============================================================
+# ENDPOINTS FAL.AI (Era3D + Hunyuan3D v3.1 Pro)
+# ============================================================
+
+
+@app.post("/api/generate-3d-hunyuan")
+async def generate_3d_hunyuan(request: dict):
+    """
+    Genera modelo 3D con Hunyuan3D v3.1 Pro.
+    Acepta single-image (image_url) o multi-view (image_urls).
+    """
+    # Aceptar ambos formatos: single image o array
+    image_url = request.get("image_url", "")
+    image_urls = request.get("image_urls", [])
+    prompt = request.get("prompt", "")
+
+    if image_url and not image_urls:
+        image_urls = [image_url]
+
+    if not image_urls:
+        return JSONResponse(status_code=400, content={"error": "image_url o image_urls requerido"})
+
+    try:
+        from fal_generator import generate_3d_hunyuan_pro
+
+        # Convertir URLs localhost a data URIs si es necesario
+        from fal_generator import _image_url_to_data_uri
+        processed_urls = []
+        for url in image_urls:
+            if "localhost" in url or "127.0.0.1" in url:
+                processed_urls.append(await _image_url_to_data_uri(url))
+            else:
+                processed_urls.append(url)
+
+        front_url = processed_urls[0]
+        right_url = processed_urls[2] if len(processed_urls) > 2 else None
+        back_url = processed_urls[3] if len(processed_urls) > 3 else None
+        left_url = processed_urls[4] if len(processed_urls) > 4 else None
+
+        logger.info(f"Hunyuan3D request: {len(processed_urls)} view(s)")
+
+        result = await generate_3d_hunyuan_pro(
+            front_url=front_url,
+            back_url=back_url,
+            left_url=left_url,
+            right_url=right_url,
+            prompt=prompt,
+            face_count=100000,
+            enable_pbr=True,
+        )
+
+        # Descargar GLB a /tmp
+        import uuid
+        job_id = uuid.uuid4().hex[:12]
+        job_dir = f"/tmp/gabimore_{job_id}"
+        os.makedirs(job_dir, exist_ok=True)
+
+        glb_path = f"{job_dir}/model.glb"
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            resp = await client.get(result["glb_url"])
+            resp.raise_for_status()
+            with open(glb_path, "wb") as f:
+                f.write(resp.content)
+
+        public_url = f"http://localhost:8000/api/download/{job_id}/model.glb"
+        file_size_mb = os.path.getsize(glb_path) / (1024 * 1024)
+        logger.info(f"Hunyuan3D GLB descargado: {public_url} ({file_size_mb:.1f} MB)")
+
+        return {
+            "model_url": public_url,
+            "glb_url": public_url,
+            "preview_url": result.get("preview_url", ""),
+            "job_id": job_id,
+            "engine": "hunyuan3d-v3.1-pro",
+        }
+    except Exception as e:
+        logger.error(f"Error en Hunyuan3D: {e}", exc_info=True)
+        return JSONResponse(status_code=500, content={"error": str(e)})
 
 if __name__ == "__main__":
     uvicorn.run(
